@@ -5,7 +5,7 @@
  *   GeoClip Map.exe
  *   portable.txt          (keeps the video cache beside the exe)
  *   README-portable.txt
- *   data/                 (created at runtime for settings)
+ *   data/                 (the video cache is kept in data/cache)
  *   + any sibling .dll next to the release binary
  *
  * Output: src-tauri/target/release/bundle/portable/GeoClip.Map_<ver>_x64_portable.zip

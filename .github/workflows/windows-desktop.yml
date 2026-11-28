@@ -56,7 +56,7 @@ jobs:
 
             ### Downloads
             - **Installer (recommended):** `GeoClip.Map_*_x64-setup.exe` (NSIS, installs for the current user, no admin) or `GeoClip.Map_*_x64_en-US.msi`
-            - **Portable:** `GeoClip.Map_*_x64_portable.zip` — unzip anywhere and run `GeoClip Map.exe`; settings and the video cache stay in `data/` beside the exe
+            - **Portable:** `GeoClip.Map_*_x64_portable.zip` — unzip anywhere and run `GeoClip Map.exe`; the video cache stays in `data\cache` beside the exe
 
             ### First run
             1. Create your own Dropbox app (Scoped access, App folder) and allow PKCE with redirect URI `http://127.0.0.1:53682/` — see [docs/DROPBOX_SETUP.md](https://github.com/cdrjohnson/geoclip-map/blob/main/docs/DROPBOX_SETUP.md).
