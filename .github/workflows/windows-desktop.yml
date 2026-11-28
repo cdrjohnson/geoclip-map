@@ -1,0 +1,93 @@
+# Build the Windows desktop app (NSIS installer, MSI and a portable zip) and attach them to a GitHub Release.
+# Triggered by pushing a tag desktop-vX.Y.Z (X.Y.Z must match package.json / tauri.conf.json), or by hand.
+name: Windows desktop
+on:
+  push:
+    tags: ['desktop-v*']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: windows-desktop-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - name: Tag matches the app version
+        if: startsWith(github.ref, 'refs/tags/desktop-v')
+        run: |
+          ver=$(node -p "require('./package.json').version")
+          [ "${GITHUB_REF_NAME}" = "desktop-v${ver}" ] || { echo "tag ${GITHUB_REF_NAME} does not match package.json version ${ver}"; exit 1; }
+  build-windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci
+      - name: Build Windows installers and create the release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VITE_DROPBOX_APP_KEY: ${{ vars.VITE_DROPBOX_APP_KEY }}
+        with:
+          tagName: desktop-v__VERSION__
+          releaseName: 'GeoClip Map Desktop v__VERSION__'
+          releaseBody: |
+            Windows desktop build of **GeoClip Map**: geotagged drone, GoPro, dashcam and phone videos and photos on a map, stored in your Dropbox, played in sync with a moving heading arrow.
+
+            ### Downloads
+            - **Installer (recommended):** `GeoClip.Map_*_x64-setup.exe` (NSIS, installs for the current user, no admin) or `GeoClip.Map_*_x64_en-US.msi`
+            - **Portable:** `GeoClip.Map_*_x64_portable.zip` — unzip anywhere and run `GeoClip Map.exe`; settings and the video cache stay in `data/` beside the exe
+
+            ### First run
+            1. Create your own Dropbox app (Scoped access, App folder) and allow PKCE with redirect URI `http://127.0.0.1:53682/` — see [docs/DROPBOX_SETUP.md](https://github.com/cdrjohnson/geoclip-map/blob/main/docs/DROPBOX_SETUP.md).
+            2. Open **Settings**, paste the App key and click **Connect**.
+            3. **Import videos & photos**. See the [User Guide](https://github.com/cdrjohnson/geoclip-map/blob/main/docs/USER_GUIDE.md) ([PDF](https://github.com/cdrjohnson/geoclip-map/raw/main/docs/USER_GUIDE.pdf)).
+
+            **Requirements:** Windows 10/11 with WebView2 (built into Windows 11 and most Windows 10). HEVC/H.265 clips need Microsoft's HEVC Video Extensions.
+            **SmartScreen:** builds are unsigned — More info → Run anyway on first launch.
+            **Satellite imagery** (EOxCloudless 2025 by EOX IT Services GmbH) is licensed CC BY-NC-SA 4.0: non-commercial use only.
+          releaseDraft: false
+          prerelease: false
+          includeUpdaterJson: false
+          projectPath: .
+          tauriScript: npm run tauri
+      - name: Package portable zip
+        run: node scripts/package-windows-portable.mjs
+      - name: Attach portable zip to the GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $zip = Get-ChildItem -Path "src-tauri/target/release/bundle/portable/*.zip" | Select-Object -First 1
+          if (-not $zip) { throw "portable zip not found" }
+          $ver = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          gh release upload "desktop-v$ver" $zip.FullName --clobber
+      - name: Upload installer + portable artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: geoclip-map-windows
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/msi/*.msi
+            src-tauri/target/release/bundle/portable/*.zip
+          if-no-files-found: warn

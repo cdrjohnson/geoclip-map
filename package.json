@@ -1,0 +1,48 @@
+{
+  "name": "geoclip-map",
+  "version": "1.0.0",
+  "private": true,
+  "description": "GeoClip Map: put geotagged drone, GoPro, dashcam and phone videos on a map and play them in sync with a moving heading arrow.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "build:tauri": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 4180 --strictPort",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:unit": "vitest run",
+    "test:e2e": "vite-node scripts/e2e.ts",
+    "fixtures": "vite-node scripts/make-fixtures.ts",
+    "icons": "node scripts/make-icons.mjs",
+    "docs:pdf": "node scripts/make-guide-pdf.mjs",
+    "tauri": "tauri",
+    "package:portable": "node scripts/package-windows-portable.mjs"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-dialog": "^2.8.4",
+    "idb": "^8.0.4",
+    "maplibre-contour": "^0.2.0",
+    "maplibre-gl": "^5.24.1",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0",
+    "@types/node": "^22.20.7",
+    "@types/react": "^18.3.32",
+    "@types/react-dom": "^18.3.7",
+    "@vitejs/plugin-react": "^5.2.0",
+    "marked": "^15.0.12",
+    "playwright-core": "^1.65.1",
+    "sharp": "^0.35.5",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.8",
+    "vitest": "^3.2.7"
+  }
+}
