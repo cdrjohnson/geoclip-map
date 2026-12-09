@@ -1,6 +1,7 @@
 // Small persisted preferences (localStorage). Pure helpers take a Storage so tests can pass a fake.
-export type BaseStyle = 'dark' | 'liberty' | 'bright' | 'positron' | 'fiord' | 'satellite'
-export const BASE_STYLES: BaseStyle[] = ['dark', 'liberty', 'bright', 'positron', 'fiord', 'satellite']
+export type BaseStyle = 'dark' | 'liberty' | 'bright' | 'positron' | 'fiord' | 'satellite' | 'esri'
+export const BASE_STYLES: BaseStyle[] = ['dark', 'liberty', 'bright', 'positron', 'fiord', 'satellite', 'esri']
+const IMAGERY = ['satellite', 'esri']
 
 export interface LayerPrefs {
   roads: boolean; roadNames: boolean; buildings: boolean; buildings3d: boolean; housenumbers: boolean
@@ -22,7 +23,7 @@ export type Units = 'imperial' | 'metric'
 
 export interface Prefs {
   base: BaseStyle
-  lastVectorBase: Exclude<BaseStyle, 'satellite'>
+  lastVectorBase: Exclude<BaseStyle, 'satellite' | 'esri'>
   layers: LayerPrefs
   layout: LayoutMode
   units: Units
@@ -41,7 +42,7 @@ export function loadPrefs(store: Store | undefined = globalThis.localStorage): P
   for (const k of Object.keys(layers) as Array<keyof LayerPrefs>) if (typeof raw.layers?.[k] === 'boolean') layers[k] = raw.layers[k]
   return {
     base: BASE_STYLES.includes(raw.base) ? raw.base : DEFAULT_PREFS.base,
-    lastVectorBase: BASE_STYLES.includes(raw.lastVectorBase) && raw.lastVectorBase !== 'satellite' ? raw.lastVectorBase : 'dark',
+    lastVectorBase: BASE_STYLES.includes(raw.lastVectorBase) && !IMAGERY.includes(raw.lastVectorBase) ? raw.lastVectorBase : 'dark',
     layers,
     layout: raw.layout === 'video' ? 'video' : 'map',
     units: raw.units === 'metric' ? 'metric' : 'imperial',

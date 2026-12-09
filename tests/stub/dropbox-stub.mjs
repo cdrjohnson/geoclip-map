@@ -4,6 +4,7 @@ import http from 'node:http'
 
 export function createDropboxStub() {
   const files = new Map() // path_lower -> { path, data: Buffer, id }
+  const folders = new Map() // path_lower -> display path (explicitly created; parents of files exist implicitly)
   const sessions = new Map() // id -> { chunks: Buffer[], offset, closed }
   const calls = []
   const faults = [] // { route, status, body, times }
@@ -25,6 +26,24 @@ export function createDropboxStub() {
   const err409 = (res, summary, error) => json(res, 409, { error_summary: summary, error })
   const readBody = (req) => new Promise((resolve) => { const c = []; req.on('data', (d) => c.push(d)); req.on('end', () => resolve(Buffer.concat(c))) })
   const meta = (f) => ({ '.tag': 'file', name: f.path.split('/').pop(), path_display: f.path, path_lower: f.path.toLowerCase(), id: f.id, size: f.data.length })
+  const fmeta = (p) => ({ '.tag': 'folder', name: p.split('/').pop(), path_display: p, path_lower: p.toLowerCase(), id: `id:folder:${p.toLowerCase()}` })
+  const parentDir = (p) => p.slice(0, p.lastIndexOf('/'))
+  /** every folder: explicit ones plus the parents of every file and folder (display case of first seen) */
+  function allFolders() {
+    const out = new Map()
+    const add = (p) => { while (p) { if (!out.has(p.toLowerCase())) out.set(p.toLowerCase(), p); p = parentDir(p) } }
+    for (const d of folders.values()) add(d)
+    for (const f of files.values()) add(parentDir(f.path))
+    return out
+  }
+  const isUnder = (p, dir) => p.toLowerCase().startsWith(dir.toLowerCase() + '/')
+  const listCursors = new Map()
+  function uniquePath(path, exists) {
+    const m = path.match(/^(.*?)(\.[^./]*)?$/)
+    let n = 1
+    while (exists(`${m[1]} (${n})${m[2] ?? ''}`)) n++
+    return `${m[1]} (${n})${m[2] ?? ''}`
+  }
   function commit(c, data) {
     let path = c.path
     const lower = () => path.toLowerCase()
@@ -45,9 +64,10 @@ export function createDropboxStub() {
     const url = new URL(req.url, 'http://x')
     const route = url.pathname
     // ---- test control ----
-    if (route === '/__stub/state') return json(res, 200, { files: [...files.values()].map((f) => ({ path: f.path, size: f.data.length })), calls, sessions: sessions.size })
+    if (route === '/__stub/state') return json(res, 200, { files: [...files.values()].map((f) => ({ path: f.path, size: f.data.length })), folders: [...allFolders().values()], calls, sessions: sessions.size })
+    if (route === '/__stub/delete' && req.method === 'POST') { const { path } = JSON.parse((await readBody(req)).toString()); files.delete(path.toLowerCase()); return json(res, 200, { ok: true }) }
     if (route === '/__stub/fault' && req.method === 'POST') { faults.push(JSON.parse((await readBody(req)).toString())); return json(res, 200, { ok: true }) }
-    if (route === '/__stub/reset') { files.clear(); sessions.clear(); calls.length = 0; faults.length = 0; return json(res, 200, { ok: true }) }
+    if (route === '/__stub/reset') { files.clear(); folders.clear(); sessions.clear(); calls.length = 0; faults.length = 0; return json(res, 200, { ok: true }) }
     // ---- temporary links (no auth, range support) ----
     if (route.startsWith('/temp/')) {
       const f = files.get(decodeURIComponent(route.slice(5)).toLowerCase())
@@ -128,9 +148,59 @@ export function createDropboxStub() {
       }
       case 'files/delete_v2': {
         const f = files.get(arg.path.toLowerCase())
-        if (!f) return err409(res, 'path_lookup/not_found/', {})
-        files.delete(arg.path.toLowerCase())
-        return json(res, 200, { metadata: meta(f) })
+        if (f) { files.delete(arg.path.toLowerCase()); return json(res, 200, { metadata: meta(f) }) }
+        const d = allFolders().get(arg.path.toLowerCase())
+        if (!d) return err409(res, 'path_lookup/not_found/', {})
+        for (const [k, v] of [...files]) if (isUnder(v.path, d)) files.delete(k)
+        for (const [k, v] of [...folders]) if (k === d.toLowerCase() || isUnder(v, d)) folders.delete(k)
+        return json(res, 200, { metadata: fmeta(d) })
+      }
+      case 'files/create_folder_v2': {
+        const p = arg.path
+        if (files.has(p.toLowerCase())) return err409(res, 'path/conflict/file/', { '.tag': 'path', path: { '.tag': 'conflict', conflict: { '.tag': 'file' } } })
+        const ex = allFolders().get(p.toLowerCase())
+        if (ex) return err409(res, 'path/conflict/folder/', { '.tag': 'path', path: { '.tag': 'conflict', conflict: { '.tag': 'folder' } } })
+        folders.set(p.toLowerCase(), p)
+        return json(res, 200, { metadata: fmeta(p) })
+      }
+      case 'files/list_folder':
+      case 'files/list_folder/continue': {
+        let st
+        if (api.endsWith('continue')) { st = listCursors.get(arg.cursor); if (!st) return err409(res, 'reset/', {}) }
+        else {
+          const base = arg.path ?? ''
+          if (base && !allFolders().has(base.toLowerCase())) return err409(res, 'path/not_found/', { '.tag': 'path', path: { '.tag': 'not_found' } })
+          const inScope = (p) => (base ? isUnder(p, base) : true) && (arg.recursive || parentDir(p).toLowerCase() === base.toLowerCase())
+          const entries = [...[...allFolders().values()].filter(inScope).map(fmeta), ...[...files.values()].filter((f) => inScope(f.path)).map(meta)]
+            .sort((a, b) => a.path_lower.localeCompare(b.path_lower))
+          st = { entries, pos: 0, limit: Math.max(1, Math.min(arg.limit ?? 2000, 2000)) }
+        }
+        const page = st.entries.slice(st.pos, st.pos + st.limit)
+        st.pos += page.length
+        const cursor = `cur-${++seq}`
+        listCursors.set(cursor, st)
+        return json(res, 200, { entries: page, cursor, has_more: st.pos < st.entries.length })
+      }
+      case 'files/move_v2': {
+        const from = arg.from_path, to = arg.to_path
+        const f = files.get(from.toLowerCase())
+        const dirs = allFolders()
+        const caseOnly = from.toLowerCase() === to.toLowerCase()
+        const taken = (p) => !(caseOnly && p.toLowerCase() === from.toLowerCase()) && (files.has(p.toLowerCase()) || dirs.has(p.toLowerCase()))
+        let dest = to
+        if (taken(dest)) { if (!arg.autorename) return err409(res, `to/conflict/${f ? 'file' : 'folder'}/`, { '.tag': 'to', to: { '.tag': 'conflict' } }); dest = uniquePath(dest, taken) }
+        if (f) {
+          files.delete(from.toLowerCase()); f.path = dest; files.set(dest.toLowerCase(), f)
+          return json(res, 200, { metadata: meta(f) })
+        }
+        const d = dirs.get(from.toLowerCase())
+        if (!d) return err409(res, 'from_lookup/not_found/', { '.tag': 'from_lookup', from_lookup: { '.tag': 'not_found' } })
+        if (isUnder(dest, d)) return err409(res, 'cant_move_folder_into_itself/', { '.tag': 'cant_move_folder_into_itself' })
+        const re = (p) => dest + p.slice(d.length)
+        for (const [k, v] of [...files]) if (isUnder(v.path, d)) { files.delete(k); v.path = re(v.path); files.set(v.path.toLowerCase(), v) }
+        for (const [k, v] of [...folders]) if (k === d.toLowerCase() || isUnder(v, d)) { folders.delete(k); const n = re(v); folders.set(n.toLowerCase(), n) }
+        folders.set(dest.toLowerCase(), dest)
+        return json(res, 200, { metadata: fmeta(dest) })
       }
       default:
         return json(res, 400, { error_summary: `stub does not implement ${api}` })

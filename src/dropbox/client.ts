@@ -131,7 +131,31 @@ export class DropboxClient {
     const r = await this.contentDownload('files/get_thumbnail_v2', { resource: { '.tag': 'path', path }, format: 'jpeg', size, mode: 'fitone_bestfit' })
     return r.blob()
   }
+  /** All entries under `path` ('' = the app folder), following list_folder/continue pages. A missing path lists as empty. */
+  async listFolder(path: string, recursive = false, limit = 2000): Promise<DropboxEntry[]> {
+    const out: DropboxEntry[] = []
+    let r: { entries: DropboxEntry[]; cursor: string; has_more: boolean }
+    try { r = await this.rpc('files/list_folder', { path, recursive, include_deleted: false, limit }) } catch (e: any) {
+      if (e?.status === 409 && /not_found/.test(e.message)) return out
+      throw e
+    }
+    out.push(...r.entries)
+    while (r.has_more) { r = await this.rpc('files/list_folder/continue', { cursor: r.cursor }); out.push(...r.entries) }
+    return out
+  }
+  /** Create a folder; an existing folder at that path is fine. */
+  async createFolder(path: string): Promise<void> {
+    try { await this.rpc('files/create_folder_v2', { path, autorename: false }) } catch (e: any) {
+      if (!(e?.status === 409 && /conflict\/folder/.test(e.message))) throw e
+    }
+  }
+  /** Move or rename a file or folder (with its contents). Returns the new metadata; autorename avoids name clashes. */
+  async move(from: string, to: string, autorename = false): Promise<DropboxEntry> {
+    const r = await this.rpc<{ metadata: DropboxEntry }>('files/move_v2', { from_path: from, to_path: to, autorename, allow_ownership_transfer: false })
+    return r.metadata
+  }
   async deletePath(path: string) {
     try { await this.rpc('files/delete_v2', { path }) } catch (e: any) { if (!(e?.status === 409 && /not_found/.test(e.message))) throw e }
   }
 }
+export interface DropboxEntry { '.tag': 'file' | 'folder' | 'deleted'; name: string; path_display: string; path_lower: string; id?: string; size?: number }

@@ -1,15 +1,17 @@
 import { SOURCE_LABEL, TYPE_LABEL, type Clip, type ClipType } from './types'
+import { inFolderView, type FolderSel } from './folders'
 
 export type DateFilter = 'all' | '7' | '30' | '365' | `month:${number}-${number}`
 export type TypeFilter = 'all' | ClipType
-export interface Filters { search: string; date: DateFilter; type: TypeFilter }
-export const DEFAULT_FILTERS: Filters = { search: '', date: 'all', type: 'all' }
+export interface Filters { search: string; date: DateFilter; type: TypeFilter; folder?: FolderSel }
+export const DEFAULT_FILTERS: Filters = { search: '', date: 'all', type: 'all', folder: 'all' }
 
 export function filterClips(clips: Clip[], f: Filters, now = Date.now()): Clip[] {
   const q = f.search.trim().toLowerCase()
   const words = q ? q.split(/\s+/) : []
   return clips.filter((c) => {
     if (f.type !== 'all' && c.type !== f.type) return false
+    if (f.folder != null && !inFolderView(c, f.folder)) return false
     if (f.date !== 'all') {
       if (f.date.startsWith('month:')) {
         const [y, m] = f.date.slice(6).split('-').map(Number)

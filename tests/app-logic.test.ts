@@ -57,12 +57,13 @@ describe('preferences', () => {
 })
 
 describe('app version', () => {
-  it('shows the package version as "v1.0.0" and package.json, tauri.conf.json and Cargo.toml agree', () => {
+  it('shows the package version (1.1.0) as "v1.1.0" and package.json, tauri.conf.json and Cargo.toml agree', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
     const tauri = JSON.parse(readFileSync(new URL('../src-tauri/tauri.conf.json', import.meta.url), 'utf8'))
     const cargo = readFileSync(new URL('../src-tauri/Cargo.toml', import.meta.url), 'utf8').match(/^version\s*=\s*"([^"]+)"/m)![1]
     expect(versionLabel(pkg.version)).toBe(`v${pkg.version}`)
     expect(versionLabel('v1.2.3')).toBe('v1.2.3')
+    expect(versionLabel(pkg.version)).toBe('v1.1.0')
     expect(tauri.version).toBe(pkg.version)
     expect(cargo).toBe(pkg.version)
   })

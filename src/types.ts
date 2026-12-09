@@ -106,6 +106,8 @@ export interface Clip {
   photo?: PhotoInfo
   /** epoch ms of the last local edit (library merge) */
   updatedAt?: number
+  /** library folder (path under /folders, '' = top level) for items not uploaded yet; uploaded items use dropboxPath */
+  folder?: string
 }
 
 export const isPhoto = (c: Pick<Clip, 'type'>) => c.type === 'photo'

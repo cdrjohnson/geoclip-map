@@ -4,5 +4,5 @@ export function isDesktop(): boolean {
   return '__TAURI_INTERNALS__' in window || '__TAURI__' in window
 }
 export const APP_VERSION: string = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.0.0'
-/** "v1.0.0" as shown next to the app name. */
+/** "v1.1.0" as shown next to the app name. */
 export const versionLabel = (v: string = APP_VERSION) => `v${v.replace(/^v/i, '')}`

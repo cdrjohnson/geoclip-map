@@ -12,6 +12,7 @@
   - A **time offset slider** fine-tunes the sync.
 - **Map/video sync:**
   - Routes are colored by type, and the video window is anchored on the map.
+  - The video window, photo viewer and picture-in-picture map are **resizable** from any edge or corner (aspect ratio kept) and **movable** by the title bar; double-click the title bar toggles your size and the default; sizes and positions are remembered.
   - The heading arrow follows playback, and **click-to-seek** works both ways (route → video, scrub bar → arrow).
   - Live speed, altitude, heading and time readout.
 - **Swap map and video:**
@@ -29,10 +30,17 @@
   - Playback streams from temporary links, with an optional local cache.
   - The library syncs between PCs.
 - **Map:**
-  - MapLibre GL with OpenFreeMap styles (Dark, Liberty, Bright, Positron, Fiord) and EOxCloudless satellite.
+  - MapLibre GL with OpenFreeMap styles (Dark, Liberty, Bright, Positron, Fiord).
+  - **Satellite:** USGS National Map orthoimagery (public domain, ~1 m) inside the US, with automatic fallback to EOX Sentinel-2 cloudless (10 m) everywhere else and wherever USGS has no tile.
+  - Optional **High-res (Esri World Imagery)** style, clearly labelled as proprietary / not open source, with Esri attribution.
   - 3D terrain, hillshade and contour lines.
   - A full **Layers** menu whose toggles are saved.
 - **Library:** thumbnails, date/month and type filters (Drone, GoPro, Dashcam, Phone, Photo), and search.
+- **Folders** (new in 1.1):
+  - A folder tree in the library: create, rename, nest (drag a folder onto another), delete (move the contents up, or delete everything), and drag clips and photos into folders.
+  - Folders are **real Dropbox folders** under `/folders` in the app folder, changed with Dropbox move operations, so nothing is re-uploaded.
+  - Selecting a folder filters the library **and the map**; **All clips** shows everything.
+  - Each media file has a `<name>.geoclip.json` companion (clip id + details) that moves with it; GPS tracks stay in `/tracks/<id>.json`, so moves never break the telemetry link. **Rescan** (also run on every connect) rebuilds folders and items from Dropbox, so they survive a reinstall even without `library.json`.
 - The app version is shown in the header.
 
 ## Install (Windows 10/11)
@@ -65,12 +73,12 @@ Optional: set `VITE_DROPBOX_APP_KEY` at build time to pre-fill the Dropbox App k
 
 ```bash
 npm run typecheck
-npm test                   # unit tests (vitest): telemetry parsers, EXIF read/write, sync math, photo matching, Dropbox client/uploads, library merge, prefs
+npm test                   # unit tests (vitest): telemetry parsers, EXIF read/write, sync math, photo matching, Dropbox client/uploads, library merge, prefs, window geometry, imagery/attribution, folders (against the stub Dropbox)
 npm run fixtures           # generate test videos/photos (needs ffmpeg)
 npm run test:e2e           # end-to-end in headless Chrome against a local STUB Dropbox server (tests/stub/dropbox-stub.mjs)
 ```
 
-The e2e suite runs the real UI against a **stub** Dropbox API, which includes injected 429/500 errors and upload resume. It does not contact real Dropbox, and it runs in Chrome, not in the Windows WebView2 shell.
+The e2e suite runs the real UI against a **stub** Dropbox API, which includes injected 429/500 errors, upload resume, and folder operations (`list_folder`, `create_folder_v2`, `move_v2`, folder delete). The imagery checks load real USGS, Sentinel-2 and Esri tiles, so they need internet access. It does not contact real Dropbox, and it runs in Chrome, not in the Windows WebView2 shell.
 
 ## Releases
 
@@ -80,7 +88,9 @@ Pushing a tag `desktop-vX.Y.Z` that matches `package.json` runs `.github/workflo
 
 - Code: [MIT](LICENSE).
 - Street maps: © OpenFreeMap, © OpenMapTiles, data © OpenStreetMap contributors (ODbL).
-- Satellite: **EOxCloudless 2025** by EOX IT Services GmbH (contains modified Copernicus Sentinel data 2025), **CC BY-NC-SA 4.0, non-commercial use only**. Using the Satellite style commercially needs a commercial EOX license or a different imagery source.
+- Satellite, US: **USGS The National Map** orthoimagery (USDA, USGS), public domain. Cached to zoom 16; closer zooms enlarge those tiles.
+- Satellite, elsewhere: **Sentinel-2 cloudless 2025** by EOX IT Services GmbH (contains modified Copernicus Sentinel data 2025), **CC BY-NC-SA 4.0, non-commercial use only**. Using it commercially needs a commercial EOX license or a different imagery source.
+- High-res (optional): **Esri World Imagery**, "Powered by Esri"; imagery: Source: Esri, Vantor, Earthstar Geographics, and the GIS User Community. **Proprietary, not open source**, used under [Esri's terms of use](https://goto.arcgisonline.com/maps/World_Imagery); production or commercial use may require an ArcGIS account or license.
 - Terrain: Mapzen terrain tiles on AWS Open Data (terrarium encoding). Contours via [maplibre-contour](https://github.com/onthegomap/maplibre-contour).
 
 ## Known limitations
@@ -90,4 +100,6 @@ Pushing a tag `desktop-vX.Y.Z` that matches `package.json` runs `.github/workflo
 - GoPro clips recorded without a GPS lock have no route.
 - HEIC/DNG photos show a Dropbox thumbnail after upload rather than a full-resolution preview.
 - Save frame needs a source that allows canvas capture. Local files and cache are expected to work, while Dropbox temporary-link streaming may not; the app reports this clearly.
+- Folder changes need Dropbox to be connected (folders can be created offline). Moving a file and its `.geoclip.json` companion is two Dropbox operations; if one is interrupted, **Rescan** repairs the link.
+- Files moved by hand in Dropbox are found by Rescan only if their `.geoclip.json` companion is moved with them.
 - Files dropped onto the window from Explorer (rather than chosen with Import) have no local path, so after upload they replay from Dropbox or the cache.

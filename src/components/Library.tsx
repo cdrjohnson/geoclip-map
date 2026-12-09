@@ -2,6 +2,9 @@ import { CameraIcon } from '../icons'
 import { fmtBytes, fmtDist, fmtDuration, type Units } from '../prefs'
 import { monthOptions, type DateFilter, type Filters, type TypeFilter } from '../filter'
 import { TYPE_COLOR, TYPE_LABEL, type Clip } from '../types'
+import type { ReactNode } from 'react'
+import { itemFolder, nameOf } from '../folders'
+import { ITEM_MIME } from './FolderTree'
 
 export interface UploadProgress { sent: number; total: number; rate: number; name: string }
 interface Props {
@@ -19,6 +22,7 @@ interface Props {
   onImport: () => void
   onMatch: () => void
   onRetry: (c: Clip) => void
+  folderTree?: ReactNode
 }
 const TYPES: TypeFilter[] = ['all', 'drone', 'gopro', 'dashcam', 'phone', 'photo']
 
@@ -55,6 +59,7 @@ export function Library(p: Props) {
           </div>
         </div>
       </div>
+      {p.folderTree}
       <div className="clip-list" data-testid="clip-list">
         {!p.all.length && (
           <div className="empty-lib">
@@ -69,8 +74,8 @@ export function Library(p: Props) {
           const isPhoto = c.type === 'photo'
           return (
             <div key={c.id} className={`clip-card${p.activeId === c.id ? ' on' : ''}`} style={{ ['--cc' as any]: color }} data-testid="clip-card" data-id={c.id} data-type={c.type}
-              draggable={isPhoto}
-              onDragStart={(e) => { e.dataTransfer.setData('application/x-geoclip-photo', c.id); e.dataTransfer.effectAllowed = 'move' }}
+              draggable
+              onDragStart={(e) => { e.dataTransfer.setData(ITEM_MIME, c.id); if (isPhoto) e.dataTransfer.setData('application/x-geoclip-photo', c.id); e.dataTransfer.effectAllowed = 'move' }}
               onClick={() => p.onOpen(c)}>
               <div className="thumb">
                 {c.thumb ? <img src={c.thumb} alt="" /> : <div className="thumb-ph">{isPhoto ? <CameraIcon size={20} /> : TYPE_LABEL[c.type][0]}</div>}
@@ -82,6 +87,7 @@ export function Library(p: Props) {
                 <div className="clip-sub">{new Date(c.recordedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}</div>
                 <div className="clip-tags">
                   <span className="badge">{TYPE_LABEL[c.type]}</span>
+                  {itemFolder(c) && <span className="folder-tag" data-testid="card-folder" title={`Folder: ${itemFolder(c)}`}>▸ {nameOf(itemFolder(c))}</span>}
                   {!isPhoto && <span className="clip-sub">{c.source === 'none' ? 'no GPS' : fmtDist(c.distanceM, p.units)}</span>}
                   {isPhoto && c.photo?.lat == null && <span className="warn-tag" title="Drag onto the map, or match to a GPX track">not placed</span>}
                   {c.uploadState === 'done' && <span className="ok-tag" title={c.dropboxPath}>Dropbox</span>}

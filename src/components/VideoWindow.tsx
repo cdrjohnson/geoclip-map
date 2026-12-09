@@ -3,7 +3,8 @@ import { CameraIcon, PauseIcon, PlayIcon, SwapIcon } from '../icons'
 import { fmtAlt, fmtDuration, fmtHeading, fmtSpeed, type LayoutMode, type Units } from '../prefs'
 import { positionAtVideoTime, snapOffset, trackTimeFor, type Position } from '../sync'
 import { SOURCE_LABEL, TYPE_COLOR, TYPE_LABEL, type Clip, type TrackPoint } from '../types'
-import { placeBeside, useAnchor, useDragOffset, useScreenRect } from '../hooks'
+import { placeBeside, useAnchor, useScreenRect } from '../hooks'
+import { ResizeHandles, useFloating } from '../floating'
 import type { MapEngine } from '../map/engine'
 
 export interface VideoHandle { seek: (t: number) => void; video: HTMLVideoElement | null; time: () => number }
@@ -38,6 +39,9 @@ export function clockAt(clip: Clip, points: TrackPoint[], videoTime: number): nu
   return clip.recordedAt ? clip.recordedAt + videoTime * 1000 : undefined
 }
 
+/** Default (and double-click) width of the video window for a map area of width w. */
+export const defaultVideoWidth = (w: number) => Math.min(470, Math.max(400, w * 0.36))
+
 export const VideoWindow = forwardRef<VideoHandle, Props>(function VideoWindow(p, ref) {
   const v = useRef<HTMLVideoElement>(null)
   const [playing, setPlaying] = useState(false)
@@ -48,7 +52,6 @@ export const VideoWindow = forwardRef<VideoHandle, Props>(function VideoWindow(p
   const [err, setErr] = useState('')
   const pendingSeek = useRef<number | null>(p.initialTime ?? null)
   const anchorPt = useAnchor(p.layout === 'map' ? p.engine : null, p.anchor?.lat, p.anchor?.lon)
-  const drag = useDragOffset(p.clip.id)
   const routeRect = useScreenRect(p.layout === 'map' ? p.engine : null, p.clip.bbox)
   const color = TYPE_COLOR[p.clip.type]
   const live = useRef({ points: p.points, offset: p.clip.offsetSec, onPosition: p.onPosition })
@@ -86,22 +89,36 @@ export const VideoWindow = forwardRef<VideoHandle, Props>(function VideoWindow(p
   const toggle = () => { const el = v.current; if (!el) return; if (el.paused) void el.play().catch((e) => setErr(String(e?.message ?? e))); else el.pause() }
 
   const large = p.layout === 'video'
-  const W = Math.min(470, Math.max(400, p.stageSize.w * 0.36))
-  const H = W * 9 / 16 + 178
-  const style = large ? undefined : placeBeside(routeRect, anchorPt, W, H, p.stageSize.w, p.stageSize.h, drag.off)
+  // aspect-locked floating window: media area follows the video's own aspect ratio; chrome = title bar + controls
+  const [ratio, setRatio] = useState(9 / 16)
+  const ctl = useRef<HTMLDivElement>(null)
+  const [ctlH, setCtlH] = useState(144)
+  useEffect(() => {
+    if (!ctl.current) return
+    const ro = new ResizeObserver(([e]) => setCtlH(Math.round(e.borderBoxSize?.[0]?.blockSize ?? e.contentRect.height)))
+    ro.observe(ctl.current)
+    return () => ro.disconnect()
+  }, [])
+  const win = useFloating({
+    kind: 'video', stage: p.stageSize, spec: { ratio, chrome: 34 + ctlH + 2, minW: 400, maxW: 1600 },
+    defaultW: defaultVideoWidth(p.stageSize.w),
+    auto: (w, h) => placeBeside(routeRect, anchorPt, w, h, p.stageSize.w, p.stageSize.h, { x: 0, y: 0 }),
+  })
+  const style = large ? undefined : { left: win.rect.left, top: win.rect.top, width: win.rect.w }
   const clock = clockAt(p.clip, p.points, t)
   const noTrack = !p.points.length
 
   return (
-    <div className={`video-win open${large ? ' large' : ''}`} style={large ? undefined : { ...style, width: W }} data-testid="video-window" data-layout={p.layout}>
-      <div className="vw-title" onPointerDown={large ? undefined : drag.onPointerDown}>
+    <div className={`video-win open${large ? ' large' : ''}${win.dragging ? ' dragging' : ''}`} style={style} data-testid="video-window" data-layout={p.layout} data-user-size={win.isUser ? '1' : '0'}>
+      {!large && <ResizeHandles begin={win.begin} testid="video" />}
+      <div className="vw-title" {...(large ? {} : win.titleProps)} title={large ? undefined : 'Drag to move · double-click: default size'} data-testid="video-title">
         <span className="vw-dot" style={{ background: color }} />
         <span className="vw-name" title={p.clip.fileName}>{p.clip.title}</span>
         <span className="badge" style={{ ['--cc' as any]: color }}>{TYPE_LABEL[p.clip.type]}</span>
         <button className="vw-btn" onClick={p.onSwap} title={large ? 'Make the map large (S)' : 'Make the video large (S)'} aria-label="Swap map and video" data-testid="btn-swap"><SwapIcon /></button>
         <button className="vw-close" onClick={p.onClose} aria-label="Close" data-testid="video-close">×</button>
       </div>
-      <div className="vw-stage">
+      <div className={`vw-stage${large ? '' : ' sized'}`} style={large ? undefined : { height: Math.round(win.rect.w * ratio) }}>
         {p.src ? (
           <video
             ref={v}
@@ -114,6 +131,7 @@ export const VideoWindow = forwardRef<VideoHandle, Props>(function VideoWindow(p
             onLoadedMetadata={(e) => {
               const el = e.currentTarget
               setDur(el.duration || p.clip.duration)
+              if (el.videoWidth && el.videoHeight) setRatio(Math.max(0.4, Math.min(1.8, el.videoHeight / el.videoWidth)))
               if (pendingSeek.current != null) { el.currentTime = Math.min(pendingSeek.current, el.duration || pendingSeek.current); pendingSeek.current = null }
               report(el.currentTime)
             }}
@@ -135,7 +153,7 @@ export const VideoWindow = forwardRef<VideoHandle, Props>(function VideoWindow(p
         </div>
         {err && <div className="vw-err">{err}</div>}
       </div>
-      <div className="vw-controls">
+      <div className="vw-controls" ref={ctl}>
         <div className="transport">
           <button className="play-btn" onClick={toggle} aria-label={playing ? 'Pause' : 'Play'} data-testid="play">{playing ? <PauseIcon /> : <PlayIcon />}</button>
           <input className="scrub" type="range" min={0} max={Math.max(0.1, dur)} step={0.05} value={Math.min(t, dur || t)} data-testid="scrub"

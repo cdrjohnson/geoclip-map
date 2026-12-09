@@ -3,14 +3,15 @@ import { convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { TopBar } from './components/TopBar'
 import { Library, type UploadProgress } from './components/Library'
 import { LayersPanel } from './components/LayersPanel'
-import { VideoWindow, type VideoHandle } from './components/VideoWindow'
+import { VideoWindow, defaultVideoWidth, type VideoHandle } from './components/VideoWindow'
+import { ResizeHandles, useFloating, useWinState } from './floating'
 import { PhotoWindow } from './components/PhotoWindow'
 import { ImportDialog } from './components/ImportDialog'
 import { SettingsDialog } from './components/SettingsDialog'
 import { MatchDialog } from './components/MatchDialog'
 import { LayersIcon, SwapIcon } from './icons'
 import { MapEngine, hasContours } from './map/engine'
-import { attributionFor, BASE_LABEL } from './map/layers'
+import { attributionFor, BASE_LABEL, isImagery, type MapView } from './map/layers'
 import { isSwapShortcut, loadPrefs, savePrefs, toggleLayout, type Prefs } from './prefs'
 import { APP_VERSION, isDesktop } from './platform'
 import { DEFAULT_FILTERS, filterClips, type Filters } from './filter'
@@ -19,7 +20,10 @@ import * as lib from './library'
 import { completeWebRedirect, ENV_DROPBOX_KEY, loadSession, saveSession, startDropboxAuth, type DropboxSession } from './dropbox/auth'
 import { DropboxClient } from './dropbox/client'
 import { uploadLarge } from './dropbox/upload'
-import { dropboxPathFor, mergeLibraries, pullLibrary, pullTrack, pushLibrary, pushTrack, trackPath } from './librarySync'
+import { dropboxPathFor, mergeLibraries, pullLibraryFile, pullTrack, pushLibrary, pushTrack, trackPath } from './librarySync'
+import { FolderTree, DeleteFolderDialog } from './components/FolderTree'
+import { childFolders, folderOfPath, isWithin, itemFolder, joinPath, nameOf, normalizeFolders, parentOf, removeFromList, renameInList, renamePath, samePath } from './folders'
+import { createFolder as dbxCreateFolder, deleteFolder as dbxDeleteFolder, moveFolder as dbxMoveFolder, moveItem as dbxMoveItem, renameDropboxPath, scanDropbox, writeSidecar } from './folderSync'
 import { fromBrowserFiles, localUrl, pathSource, pickDesktopFiles, sourceOf, type PickedFile } from './files'
 import { fileSource, type ByteSource } from './telemetry/bytes'
 import { analyzeFiles, buildPhotoClip, buildVideoClip, photoThumb, readTrackFile, videoThumb, type ImportItem } from './importer'
@@ -32,6 +36,11 @@ import { cacheName, cachedUrl, downloadToCache } from './cache'
 
 const DELETED_KEY = 'gc.deleted'
 const loadDeleted = () => new Set<string>(JSON.parse(localStorage.getItem(DELETED_KEY) ?? '[]'))
+const FOLDERS_KEY = 'gc.folders.v1'
+const PENDING_FOLDERS_KEY = 'gc.folders.pending.v1'
+const loadList = (k: string): string[] => { try { return JSON.parse(localStorage.getItem(k) ?? '[]') } catch { return [] } }
+/** Path of `p` after folder `f` is removed and its contents move up one level. */
+const liftPath = (p: string, f: string) => { const parent = parentOf(f); const rest = p.length > f.length ? p.slice(f.length + 1) : ''; return joinPath(parent, rest) || parent }
 const blobToDataUrl = (b: Blob) => new Promise<string>((res) => { const r = new FileReader(); r.onload = () => res(String(r.result)); r.readAsDataURL(b) })
 const isTyping = (e: KeyboardEvent) => { const t = e.target as HTMLElement | null; return !!t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable) }
 
@@ -47,6 +56,17 @@ export function App() {
   const [tracks, setTracks] = useState<Record<string, TrackPoint[]>>({})
   const tracksRef = useRef(tracks); tracksRef.current = tracks
   const [filters, setFilters] = useState<Filters>(DEFAULT_FILTERS)
+  // ---------- folders ----------
+  const [folders, setFoldersRaw] = useState<string[]>(() => normalizeFolders(loadList(FOLDERS_KEY)))
+  const foldersRef = useRef(folders); foldersRef.current = folders
+  const setFolders = useCallback((f: string[] | ((x: string[]) => string[])) => {
+    setFoldersRaw((prev) => { const n = normalizeFolders(typeof f === 'function' ? f(prev) : f); foldersRef.current = n; localStorage.setItem(FOLDERS_KEY, JSON.stringify(n)); return n })
+  }, [])
+  const pendingFolders = useRef<string[]>(loadList(PENDING_FOLDERS_KEY))
+  const setPending = (l: string[]) => { pendingFolders.current = normalizeFolders(l); localStorage.setItem(PENDING_FOLDERS_KEY, JSON.stringify(pendingFolders.current)) }
+  const [folderBusy, setFolderBusy] = useState('')
+  const folderBusyRef = useRef(''); folderBusyRef.current = folderBusy
+  const [deleting, setDeleting] = useState<string | null>(null)
   const [activeId, setActiveId] = useState<string | null>(null)
   const [openAt, setOpenAt] = useState<{ t?: number; anchor: { lat: number; lon: number } | null }>({ anchor: null })
   const [videoSrc, setVideoSrc] = useState<VideoSrc | null>(null)
@@ -96,7 +116,7 @@ export function App() {
     window.clearTimeout(pushTimer.current)
     pushTimer.current = window.setTimeout(() => {
       const c = clientRef.current
-      if (c) void pushLibrary(c, clipsRef.current).catch((e) => console.warn('library sync', e))
+      if (c) void pushLibrary(c, clipsRef.current, foldersRef.current).catch((e) => console.warn('library sync', e))
     }, 1500)
   }, [])
 
@@ -126,7 +146,12 @@ export function App() {
         const a = await client.account()
         if (stop) return
         setAccount(a.name?.display_name ?? a.email ?? '')
-        const remote = await pullLibrary(client)
+        // folders made while offline are created first
+        for (const f of pendingFolders.current) await dbxCreateFolder(client, f)
+        setPending([])
+        const { clips: remote, folders: remoteFolders } = await pullLibraryFile(client)
+        if (stop) return
+        setFolders((f) => [...f, ...remoteFolders])
         const merged = mergeLibraries(clipsRef.current, remote, loadDeleted())
         for (const id of merged.added) {
           const c = merged.clips.find((x) => x.id === id)!
@@ -136,14 +161,40 @@ export function App() {
           }
         }
         for (const c of merged.clips) if (merged.added.includes(c.id) || merged.updated.includes(c.id)) await lib.putClip(c)
-        if (!stop) setClips(merged.clips)
+        if (stop) return
+        setClips(merged.clips); clipsRef.current = merged.clips
         if (merged.added.length) flash(`Synced ${merged.added.length} item(s) from Dropbox.`)
+        // the folder tree and item locations come from Dropbox itself (survives reinstall / moves made in Dropbox)
+        await rescanRef.current(client, true)
       } catch (e: any) {
         if (!stop) setDbxError(String(e?.message ?? e))
       } finally { if (!stop) setSyncing(false) }
     })()
     return () => { stop = true }
   }, [client, flash])
+
+  // ---------- rescan Dropbox ----------
+  const rescan = useCallback(async (c: DropboxClient, quiet = false) => {
+    setFolderBusy('Scanning Dropbox…')
+    try {
+      const r = await scanDropbox(c, clipsRef.current)
+      const notUploaded = clipsRef.current.filter((x) => !x.dropboxPath && x.folder).map((x) => x.folder!)
+      setFolders([...r.folders, ...notUploaded, ...pendingFolders.current])
+      for (const [id, path] of Object.entries(r.relocated)) updateClip(id, { dropboxPath: path, folder: undefined, uploadState: 'done', updatedAt: Date.now() })
+      const deleted = loadDeleted()
+      const added = r.added.filter((x) => !deleted.has(x.id))
+      for (const x of added) {
+        if (x.type === 'photo' && !x.thumb) { try { x.thumb = await blobToDataUrl(await c.thumbnail(x.dropboxPath!, 'w256h256')) } catch { /* none */ } }
+        await lib.putClip(x)
+        if (x.type !== 'photo') { const pts = await pullTrack(c, x.id).catch(() => null); if (pts) { await lib.putTrack(x.id, pts); setTracks((t) => ({ ...t, [x.id]: pts })) } }
+      }
+      if (added.length) setClips((prev) => [...prev.filter((p) => !added.some((a) => a.id === p.id)), ...added].sort((a, b) => b.recordedAt - a.recordedAt))
+      const moved = Object.keys(r.relocated).length
+      if (added.length || moved) schedulePush()
+      if (!quiet || added.length || moved) flash(`Dropbox scanned: ${r.folders.length} folder(s)${added.length ? `, ${added.length} item(s) restored` : ''}${moved ? `, ${moved} item(s) found in a new place` : ''}${r.missing.length ? `, ${r.missing.length} item(s) not found in Dropbox` : ''}.`)
+    } catch (e: any) { if (!quiet) flash(`Rescan failed: ${e?.message ?? e}`); else console.warn('scan', e) } finally { setFolderBusy('') }
+  }, [setFolders, updateClip, schedulePush, flash])
+  const rescanRef = useRef(rescan); rescanRef.current = rescan
 
   // ---------- upload queue ----------
   const uploading = useRef(false)
@@ -161,7 +212,7 @@ export function App() {
   }, [])
 
   useEffect(() => {
-    if (!client || uploading.current || syncing) return
+    if (!client || uploading.current || syncing || folderBusy) return
     const next = clips.find((c) => (c.uploadState === 'pending' || c.uploadState === 'uploading') && !failed.current.has(c.id))
     if (!next) return
     uploading.current = true
@@ -173,7 +224,8 @@ export function App() {
         updateClip(c.id, { uploadState: 'uploading', uploadError: undefined })
         const state = await lib.getUploadState(c.id)
         let last = { t: performance.now(), sent: state?.offset ?? 0 }, rate = 0
-        const r = await uploadLarge(client, (o, l) => src.read(o, l), src.size, c.dropboxPath ?? dropboxPathFor(c), {
+        // a resumed upload keeps the path it started with; a folder change made meanwhile is applied afterwards
+        const r = await uploadLarge(client, (o, l) => src.read(o, l), src.size, state?.path ?? dropboxPathFor(c), {
           state,
           onState: (s) => lib.putUploadState(c.id, s),
           onProgress: (sent, total) => {
@@ -183,12 +235,19 @@ export function App() {
           },
         })
         await lib.putUploadState(c.id, null)
-        const patch: Partial<Clip> = { dropboxPath: r.path_display, uploadState: 'done', uploadError: undefined, updatedAt: Date.now() }
+        const cur = clipsRef.current.find((x) => x.id === c.id) ?? c
+        let finalPath = r.path_display
+        const want = cur.folder ?? ''
+        if (!samePath(folderOfPath(finalPath), want)) finalPath = await dbxMoveItem(client, { ...cur, dropboxPath: finalPath }, want)
+        const patch: Partial<Clip> = { dropboxPath: finalPath, folder: undefined, uploadState: 'done', uploadError: undefined, updatedAt: Date.now() }
         const pts = tracksRef.current[c.id]
         if (c.type !== 'photo' && pts?.length) { await pushTrack(client, c.id, pts); patch.dropboxTrackPath = trackPath(c.id) }
-        if (c.type === 'photo' && !c.thumb) {
-          try { patch.thumb = await blobToDataUrl(await client.thumbnail(r.path_display, 'w256h256')) } catch { /* no thumbnail */ }
+        const now = clipsRef.current.find((x) => x.id === c.id) ?? cur
+        if (c.type === 'photo' && !now.thumb) {
+          try { patch.thumb = await blobToDataUrl(await client.thumbnail(finalPath, 'w256h256')) } catch { /* no thumbnail */ }
         }
+        // sidecar beside the file (clip id, metadata, thumbnail, track link) so a rescan can rebuild the library
+        await writeSidecar(client, { ...now, ...patch }, finalPath).catch((e) => console.warn('sidecar', e))
         updateClip(c.id, patch)
         schedulePush()
       } catch (e: any) {
@@ -200,7 +259,7 @@ export function App() {
         setClips((x) => [...x]) // re-run the queue
       }
     })()
-  }, [client, clips, syncing, uploadSource, updateClip, schedulePush])
+  }, [client, clips, syncing, folderBusy, uploadSource, updateClip, schedulePush])
 
   // ---------- map ----------
   useEffect(() => {
@@ -211,6 +270,14 @@ export function App() {
     return () => { e.destroy(); setEngine(null) }
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { engine?.setBase(prefs.base) }, [engine, prefs.base])
+  // attribution follows what is on screen (USGS imagery only credited where it is shown)
+  const [mapView, setMapView] = useState<MapView | undefined>()
+  useEffect(() => {
+    if (!engine) return
+    const upd = () => { try { setMapView(engine.view()) } catch { /* not ready */ } }
+    ;(engine as any).cb.onMoveEnd = upd
+    engine.map.once('load', upd); upd()
+  }, [engine])
   useEffect(() => { engine?.setPrefs(prefs.layers) }, [engine, prefs.layers])
 
   const shown = useMemo(() => filterClips(clips, filters), [clips, filters])
@@ -239,6 +306,14 @@ export function App() {
   }, [])
   const active = clips.find((c) => c.id === activeId) ?? null
   const layout = active ? prefs.layout : 'map'
+  // picture-in-picture map (video-large layout): docked bottom-right, resizable from its free sides
+  const pip = useFloating({
+    kind: 'pip', stage, spec: { ratio: 0.75, chrome: 0, minW: 220, maxW: 1100 }, fixedPosition: true,
+    defaultW: Math.min(460, Math.max(260, stage.w * 0.3)),
+    auto: (w, h) => ({ left: stage.w - w - 16, top: stage.h - h - 16 }),
+  })
+  useEffect(() => { if (layout === 'video') engine?.resize() }, [engine, layout, pip.rect.w, pip.rect.h])
+  const [videoWin] = useWinState('video')
   useEffect(() => {
     if (!engine) return
     const t = window.setTimeout(() => {
@@ -266,10 +341,10 @@ export function App() {
     setOpenAt({ t, anchor: anchorPt })
     if (!at && c.bbox && engine && prefs.layout === 'map') {
       // leave room on the right for the video window
-      const w = Math.min(470, Math.max(400, stage.w * 0.36))
+      const w = videoWin?.user && !videoWin.useDefault ? videoWin.user.w : defaultVideoWidth(stage.w)
       engine.fit(c.bbox, { padding: { top: 70, bottom: 50, left: 60, right: Math.min(stage.w * 0.6, w + 80) }, maxZoom: 16 })
     }
-  }, [activeId, engine, prefs.layout, stage.w])
+  }, [activeId, engine, prefs.layout, stage.w, videoWin])
 
   // route / pin clicks: on the open clip = seek, elsewhere = open that clip at that point
   useEffect(() => {
@@ -304,7 +379,7 @@ export function App() {
       } catch (e: any) { if (!stop) setVideoErr(String(e?.message ?? e)) }
     })()
     return () => { stop = true }
-  }, [active?.id, active?.dropboxPath, client]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [active?.id, !!active?.dropboxPath, client]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // resolve the photo viewer image
   const openPhoto = clips.find((c) => c.id === photoId && c.type === 'photo') ?? null
@@ -441,10 +516,12 @@ export function App() {
   const confirmImport = async () => {
     if (!importing) return
     const added: Clip[] = []
+    const importFolder = filters.folder && filters.folder !== 'all' ? filters.folder : ''
     const newTracks: Record<string, TrackPoint[]> = {}
     for (const it of importing.items) {
       if (it.kind === 'video') {
         const { clip, points } = buildVideoClip(it)
+        if (importFolder) clip.folder = importFolder
         await lib.putTrack(clip.id, points); newTracks[clip.id] = points
         if (it.file.file) sessionFiles.current.set(clip.id, it.file.file)
         await lib.putClip(clip); added.push(clip)
@@ -452,6 +529,7 @@ export function App() {
         if (url) void videoThumb(url).then((thumb) => thumb && updateClip(clip.id, { thumb }))
       } else {
         const clip = buildPhotoClip(it)
+        if (importFolder) clip.folder = importFolder
         if (it.file.file) { sessionFiles.current.set(clip.id, it.file.file); if (it.file.size < 64 * 1024 * 1024) await lib.putBlob(clip.id, it.file.file) }
         await lib.putClip(clip); added.push(clip)
         void (async () => {
@@ -471,7 +549,7 @@ export function App() {
     const pts: Array<[number, number]> = []
     for (const c of added) { if (c.bbox) pts.push([c.bbox[0], c.bbox[1]], [c.bbox[2], c.bbox[3]]); if (c.photo?.lat != null) pts.push([c.photo.lon!, c.photo.lat]) }
     if (pts.length && engine) engine.fit([Math.min(...pts.map((p) => p[0])), Math.min(...pts.map((p) => p[1])), Math.max(...pts.map((p) => p[0])), Math.max(...pts.map((p) => p[1]))], { maxZoom: 15 })
-    flash(`Added ${added.length} item(s).${client ? ' Uploading to Dropbox…' : ' Connect Dropbox in Settings to upload.'}`)
+    flash(`Added ${added.length} item(s)${importFolder ? ` to “${nameOf(importFolder)}”` : ''}.${client ? ' Uploading to Dropbox…' : ' Connect Dropbox in Settings to upload.'}`)
   }
 
   // ---------- save frame ----------
@@ -485,6 +563,7 @@ export function App() {
       const clip: Clip = {
         id: lib.newId(), title: `${active.title} · frame ${vt.toFixed(1)} s`, type: 'photo', fileName: frameFileName(active.fileName, vt), size: shot.blob.size,
         duration: 0, recordedAt: abs ?? now, addedAt: now, updatedAt: now, offsetSec: 0, source: 'none', distanceM: 0, thumb: shot.thumb, uploadState: 'pending',
+        folder: itemFolder(active) || undefined,
         photo: { lat: pos?.lat, lon: pos?.lon, alt: pos?.alt, heading: pos?.heading, placement: pos ? 'frame' : 'none', width: shot.width, height: shot.height, make: 'GeoClip Map', model: 'Video frame', format: 'jpeg', fromClipId: active.id, fromVideoTime: vt },
       }
       await lib.putBlob(clip.id, shot.blob)
@@ -510,6 +589,94 @@ export function App() {
     saveSession(null); setSession(null)
   }
 
+  // ---------- folder operations (real Dropbox folders under /folders) ----------
+  const folderOp = async (label: string, fn: () => Promise<void>) => {
+    if (folderBusyRef.current) { flash('Please wait for the current folder change to finish.'); return }
+    setFolderBusy(label); folderBusyRef.current = label
+    try { await fn(); schedulePush() } catch (e: any) { flash(`${label.replace(/…$/, '')} failed: ${e?.message ?? e}`) } finally { setFolderBusy(''); folderBusyRef.current = '' }
+  }
+  const hasUploadedIn = (f: string) => clipsRef.current.some((c) => c.dropboxPath && isWithin(itemFolder(c), f))
+  /** a folder made offline that is not in Dropbox yet (nor anything inside it) */
+  const isPendingOnly = (f: string) => !hasUploadedIn(f) && pendingFolders.current.some((p) => samePath(p, f))
+  const onCreateFolder = (parent: string, name: string) => void folderOp('Creating folder…', async () => {
+    const path = joinPath(parent, name)
+    if (client) await dbxCreateFolder(client, path); else setPending([...pendingFolders.current, path])
+    setFolders((f) => [...f, path])
+    flash(client ? `Folder “${name}” created in Dropbox.` : `Folder “${name}” created. It is added to Dropbox when you connect.`)
+  })
+  /** rename (same parent) or move (new parent) a folder and everything inside it */
+  const relocateFolder = (from: string, to: string, label: string) => folderOp(label, async () => {
+    if (samePath(from, to) && from === to) return
+    let final = to
+    if (client) {
+      try { final = await dbxMoveFolder(client, from, to) } catch (e: any) {
+        if (e?.status === 409 && /from_lookup\/not_found/.test(e.message) && !hasUploadedIn(from)) await dbxCreateFolder(client, to) // only existed locally
+        else throw e
+      }
+    } else if (!isPendingOnly(from)) throw new Error('Connect Dropbox to change folders that are already in Dropbox.')
+    setPending(renameInList(pendingFolders.current, from, final))
+    setFolders((f) => renameInList(f, from, final))
+    setClips((prev) => prev.map((c) => {
+      const n = c.dropboxPath ? { ...c, dropboxPath: renameDropboxPath(c.dropboxPath, from, final) } : c.folder && isWithin(c.folder, from) ? { ...c, folder: renamePath(c.folder, from, final) } : c
+      if (n !== c && (n.dropboxPath !== c.dropboxPath || n.folder !== c.folder)) { n.updatedAt = Date.now(); void lib.putClip(n); return n }
+      return c
+    }))
+    setFilters((x) => (x.folder && x.folder !== 'all' && isWithin(x.folder, from) ? { ...x, folder: renamePath(x.folder, from, final) } : x))
+  })
+  const onRenameFolder = (path: string, name: string) => void relocateFolder(path, joinPath(parentOf(path), name), 'Renaming folder…')
+  const onMoveFolder = (from: string, toParent: string) => {
+    const name = nameOf(from)
+    if (childFolders(foldersRef.current, toParent).some((s) => samePath(nameOf(s), name))) { flash(`“${toParent ? nameOf(toParent) : 'Top level'}” already has a folder named “${name}”.`); return }
+    void relocateFolder(from, joinPath(toParent, name), 'Moving folder…')
+  }
+  const onDropItems = (ids: string[], folder: string) => void folderOp('Moving…', async () => {
+    let n = 0, needDbx = 0
+    for (const id of ids) {
+      const c = clipsRef.current.find((x) => x.id === id)
+      if (!c || samePath(itemFolder(c), folder)) continue
+      if (!c.dropboxPath) { updateClip(id, { folder: folder || undefined, updatedAt: Date.now() }); n++; continue }
+      if (!client) { needDbx++; continue }
+      const to = await dbxMoveItem(client, c, folder)
+      updateClip(id, { dropboxPath: to, folder: undefined, updatedAt: Date.now() }); n++
+    }
+    if (needDbx) flash('Connect Dropbox to move items that are already uploaded.')
+    else if (n) flash(`Moved ${n} item(s) to ${folder ? `“${nameOf(folder)}”` : 'Unfiled'}.`)
+  })
+  const removeLocal = async (ids: string[]) => {
+    const del = loadDeleted()
+    for (const id of ids) { await lib.deleteClip(id); del.add(id) }
+    localStorage.setItem(DELETED_KEY, JSON.stringify([...del]))
+    setClips((prev) => prev.filter((x) => !ids.includes(x.id)))
+    if (activeId && ids.includes(activeId)) setActiveId(null)
+    if (photoId && ids.includes(photoId)) setPhotoId(null)
+  }
+  const onDeleteFolder = (folder: string, mode: 'moveUp' | 'delete') => void folderOp('Deleting folder…', async () => {
+    setDeleting(null)
+    const parent = parentOf(folder)
+    const within = clipsRef.current.filter((c) => isWithin(itemFolder(c), folder))
+    let folderMoves: Array<{ from: string; to: string }> = [], moved: Record<string, string> = {}
+    if (client) {
+      const r = await dbxDeleteFolder(client, folder, mode, clipsRef.current)
+      folderMoves = r.folderMoves; moved = r.moved
+    } else if (!isPendingOnly(folder)) throw new Error('Connect Dropbox to delete folders that are already in Dropbox.')
+    const lift = (p: string) => { const fm = folderMoves.find((m) => isWithin(p, m.from)); return fm ? renamePath(p, fm.from, fm.to) : liftPath(p, folder) }
+    if (mode === 'delete') {
+      await removeLocal(within.map((c) => c.id))
+      setFolders((f) => removeFromList(f, folder))
+      setPending(removeFromList(pendingFolders.current, folder))
+    } else {
+      setFolders((f) => [...removeFromList(f, folder), ...f.filter((p) => isWithin(p, folder) && !samePath(p, folder)).map(lift)])
+      setPending([...removeFromList(pendingFolders.current, folder), ...pendingFolders.current.filter((p) => isWithin(p, folder) && !samePath(p, folder)).map(lift)])
+      for (const c of within) {
+        if (moved[c.id]) updateClip(c.id, { dropboxPath: moved[c.id], updatedAt: Date.now() })
+        else if (c.dropboxPath) { const fm = folderMoves.find((m) => isWithin(folderOfPath(c.dropboxPath!), m.from)); if (fm) updateClip(c.id, { dropboxPath: renameDropboxPath(c.dropboxPath, fm.from, fm.to), updatedAt: Date.now() }) }
+        else if (c.folder) updateClip(c.id, { folder: lift(c.folder) || undefined, updatedAt: Date.now() })
+      }
+    }
+    setFilters((x) => (x.folder && x.folder !== 'all' && isWithin(x.folder, folder) ? { ...x, folder: mode === 'delete' ? parent || 'all' : lift(x.folder) || parent } : x))
+    flash(mode === 'delete' ? `Deleted “${nameOf(folder)}” and ${within.length} item(s).` : `Deleted “${nameOf(folder)}”; its contents moved to ${parent ? `“${nameOf(parent)}”` : 'the top level'}.`)
+  })
+
   const removeClip = async (c: Clip) => {
     if (!window.confirm(`Remove "${c.title}" from the library?${c.dropboxPath ? '\n\nThe file stays in your Dropbox app folder.' : ''}`)) return
     await lib.deleteClip(c.id)
@@ -525,22 +692,27 @@ export function App() {
   const viewLabel = [BASE_LABEL[prefs.base], prefs.layers.terrain3d && '3D terrain', prefs.layers.hillshade && 'Hillshade', prefs.layers.contours && 'Contours'].filter(Boolean).join(' · ')
 
   return (
-    <div className="app" data-layout={layout}>
+    <div className="app" data-layout={layout} style={{ ['--pip-w' as any]: `${pip.rect.w}px` }}>
       <div className="app-body">
         <Library all={clips} shown={shown} filters={filters} onFilters={setFilters} activeId={activeId ?? photoId} units={prefs.units} uploads={uploads} queued={queued} connected={!!client}
           onOpen={(c) => openClip(c)} onRemove={removeClip} onImport={() => void pickFiles({ kind: 'import' })} onMatch={() => setMatchOpen({ track: null })}
-          onRetry={(c) => { failed.current.delete(c.id); updateClip(c.id, { uploadState: 'pending', uploadError: undefined }) }} />
+          onRetry={(c) => { failed.current.delete(c.id); updateClip(c.id, { uploadState: 'pending', uploadError: undefined }) }}
+          folderTree={<FolderTree folders={folders} clips={clips} selected={filters.folder ?? 'all'} busy={folderBusy} connected={!!client}
+            onSelect={(f) => setFilters((x) => ({ ...x, folder: f }))} onCreate={onCreateFolder} onRename={onRenameFolder} onMoveFolder={onMoveFolder}
+            onDelete={(f) => setDeleting(f)} onDropItems={onDropItems} onRescan={() => { if (client) void rescan(client) }} />} />
         <div className="map-pane">
           <TopBar version={APP_VERSION} search={filters.search} onSearch={(s) => setFilters({ ...filters, search: s })}
-            satellite={prefs.base === 'satellite'}
-            onStreet={() => setPrefs((p) => ({ base: p.base === 'satellite' ? p.lastVectorBase : p.base }))}
-            onSatellite={() => setPrefs((p) => ({ base: 'satellite', lastVectorBase: p.base === 'satellite' ? p.lastVectorBase : p.base }))}
+            satellite={isImagery(prefs.base)}
+            onStreet={() => setPrefs((p) => ({ base: isImagery(p.base) ? p.lastVectorBase : p.base }))}
+            onSatellite={() => setPrefs((p) => (isImagery(p.base) ? {} : { base: 'satellite', lastVectorBase: p.base as Prefs['lastVectorBase'] }))}
             tilt={prefs.layers.terrain3d} onTilt={() => setPrefs((p) => ({ layers: { ...p.layers, terrain3d: !p.layers.terrain3d } }))}
             dropbox={{ connected: !!client, label: client ? (syncing ? 'Syncing…' : 'Dropbox connected') : 'Connect Dropbox' }}
             onDropbox={() => setSettingsOpen(true)} onSettings={() => setSettingsOpen(true)} />
           <div className="stage" ref={stageEl}>
-            <div className={`map-wrap${layout === 'video' ? ' pip' : ''}`} onDragOver={(e) => { if (e.dataTransfer.types.includes('application/x-geoclip-photo') || e.dataTransfer.types.includes('Files')) e.preventDefault() }} onDrop={onDropOnMap} data-testid="map-wrap">
+            <div className={`map-wrap${layout === 'video' ? ' pip' : ''}${pip.dragging ? ' dragging' : ''}`} style={layout === 'video' ? { left: pip.rect.left, top: pip.rect.top, width: pip.rect.w, height: pip.rect.h, right: 'auto', bottom: 'auto' } : undefined}
+              data-user-size={layout === 'video' && pip.isUser ? '1' : '0'} onDragOver={(e) => { if (e.dataTransfer.types.includes('application/x-geoclip-photo') || e.dataTransfer.types.includes('Files')) e.preventDefault() }} onDrop={onDropOnMap} data-testid="map-wrap">
               <div id="map" ref={mapEl} data-testid="map" />
+              {layout === 'video' && <ResizeHandles begin={pip.begin} dirs={['n', 'w', 'nw']} testid="pip" onDoubleClick={pip.titleProps.onDoubleClick} />}
               {layout === 'video' && <button className="pip-swap" onClick={swap} title="Make the map large (S)" aria-label="Make the map large" data-testid="pip-swap"><SwapIcon /></button>}
               {layout === 'map' && (
                 <div className="map-hud tr">
@@ -553,12 +725,12 @@ export function App() {
               )}
               {layout === 'map' && layersOpen && (
                 <LayersPanel base={prefs.base} prefs={prefs.layers} contours={hasContours()}
-                  onBase={(b) => setPrefs((p) => ({ base: b, lastVectorBase: b === 'satellite' ? p.lastVectorBase : b }))}
+                  onBase={(b) => setPrefs((p) => ({ base: b, lastVectorBase: isImagery(b) ? p.lastVectorBase : (b as Prefs['lastVectorBase']) }))}
                   onToggle={(k, v) => setPrefs((p) => ({ layers: { ...p.layers, [k]: v } }))} onClose={() => setLayersOpen(false)} />
               )}
               {placing && <div className="map-hud bl"><div className="hint"><strong>Click the map</strong> where the photo was taken. Esc cancels.</div></div>}
               {!placing && layout === 'map' && !clips.length && <div className="map-hud bl"><div className="hint"><strong>Import</strong> videos and photos to see their routes and pins. Click a route to play it in sync.</div></div>}
-              <div className="map-attrib" data-testid="attribution" dangerouslySetInnerHTML={{ __html: attributionFor(prefs.base, prefs.layers) }} />
+              <div className="map-attrib" data-testid="attribution" dangerouslySetInnerHTML={{ __html: attributionFor(prefs.base, prefs.layers, mapView) }} />
             </div>
             {active && (
               <VideoWindow ref={videoRef} key={active.id} clip={active} points={tracks[active.id] ?? []} src={videoSrc} srcError={videoErr} layout={layout} units={prefs.units}
@@ -600,6 +772,11 @@ export function App() {
       {settingsOpen && (
         <SettingsDialog prefs={prefs} version={APP_VERSION} connected={!!client} account={account} busy={dbxBusy} error={dbxError}
           onPrefs={(p) => setPrefs(p)} onConnect={() => void connect()} onDisconnect={() => void disconnect()} onClose={() => setSettingsOpen(false)} onLink={openLink} />
+      )}
+      {deleting && (
+        <DeleteFolderDialog path={deleting} connected={!!client} items={clips.filter((c) => isWithin(itemFolder(c), deleting)).length}
+          subfolders={folders.filter((f) => isWithin(f, deleting) && !samePath(f, deleting)).length}
+          onCancel={() => setDeleting(null)} onConfirm={(m) => onDeleteFolder(deleting, m)} />
       )}
       {matchOpen && (
         <MatchDialog photos={unplaced} track={matchOpen.track} onPickTrack={() => void pickFiles({ kind: 'track' })} onCancel={() => setMatchOpen(null)}

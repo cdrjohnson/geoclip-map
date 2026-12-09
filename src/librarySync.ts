@@ -1,17 +1,19 @@
 // /library.json + /tracks/<id>.json in the Dropbox app folder, so the library follows you to another PC.
 import type { Clip, TrackPoint } from './types'
 import type { DropboxClient } from './dropbox/client'
+import { mediaPathFor } from './folders'
 
 export const LIBRARY_PATH = '/library.json'
 export const trackPath = (id: string) => `/tracks/${id}.json`
-/** Videos go to /videos, photos to /photos, saved frames to /photos/frames. Names are never overwritten (Dropbox autorename). */
-export function dropboxPathFor(c: Pick<Clip, 'type' | 'fileName' | 'photo'>): string {
-  const safe = c.fileName.replace(/[\\/:*?"<>|]+/g, '_')
-  if (c.type !== 'photo') return `/videos/${safe}`
-  return c.photo?.placement === 'frame' ? `/photos/frames/${safe}` : `/photos/${safe}`
+/**
+ * Top level: videos go to /videos, photos to /photos, saved frames to /photos/frames; items in a library folder go to
+ * /folders/<folder>/. Names are never overwritten (Dropbox autorename).
+ */
+export function dropboxPathFor(c: Pick<Clip, 'type' | 'fileName' | 'photo' | 'folder'>): string {
+  return mediaPathFor(c, c.folder ?? '')
 }
 
-export interface LibraryFile { version: 1; app: 'GeoClip Map'; savedAt: number; clips: Clip[] }
+export interface LibraryFile { version: 1; app: 'GeoClip Map'; savedAt: number; clips: Clip[]; folders?: string[] }
 
 /** What we store remotely: no machine-specific paths or upload errors. */
 export function toRemote(c: Clip): Clip {
@@ -40,11 +42,14 @@ export function mergeLibraries(local: Clip[], remote: Clip[], deletedIds: Set<st
 }
 
 export async function pullLibrary(client: DropboxClient): Promise<Clip[]> {
-  const f = await client.downloadJson<LibraryFile>(LIBRARY_PATH)
-  return f?.clips ?? []
+  return (await pullLibraryFile(client)).clips
 }
-export async function pushLibrary(client: DropboxClient, clips: Clip[]) {
-  const f: LibraryFile = { version: 1, app: 'GeoClip Map', savedAt: Date.now(), clips: clips.filter((c) => c.dropboxPath).map(toRemote) }
+export async function pullLibraryFile(client: DropboxClient): Promise<{ clips: Clip[]; folders: string[] }> {
+  const f = await client.downloadJson<LibraryFile>(LIBRARY_PATH)
+  return { clips: f?.clips ?? [], folders: f?.folders ?? [] }
+}
+export async function pushLibrary(client: DropboxClient, clips: Clip[], folders?: string[]) {
+  const f: LibraryFile = { version: 1, app: 'GeoClip Map', savedAt: Date.now(), clips: clips.filter((c) => c.dropboxPath).map(toRemote), ...(folders ? { folders } : {}) }
   await client.uploadJson(LIBRARY_PATH, f)
 }
 export async function pushTrack(client: DropboxClient, id: string, points: TrackPoint[]) {

@@ -24,9 +24,10 @@ export function LayersPanel({ base, prefs, contours, onBase, onToggle, onClose }
       <div className="lp-body">
         <div className="lp-sec">Base style</div>
         {BASE_STYLES.map((b) => (
-          <label key={b} className="lp-row"><input type="radio" name="base-style" value={b} checked={base === b} onChange={() => onBase(b)} /> {BASE_LABEL[b]}</label>
+          <label key={b} className="lp-row"><input type="radio" name="base-style" value={b} checked={base === b} onChange={() => onBase(b)} /> {BASE_LABEL[b]}{b === 'esri' && <span className="lp-tag" title="Proprietary imagery; Esri terms of use apply">not open source</span>}</label>
         ))}
-        {base === 'satellite' && <div className="lp-note">Satellite: EOxCloudless 2025, CC BY-NC-SA 4.0 (non-commercial use).</div>}
+        {base === 'satellite' && <div className="lp-note" data-testid="sat-note">Satellite: USGS National Map orthoimagery (public domain, about 1 m) inside the US; Sentinel-2 cloudless 2025 by EOX (CC BY-NC-SA 4.0, non-commercial use only) elsewhere and when zoomed out.</div>}
+        {base === 'esri' && <div className="lp-note warn" data-testid="esri-note">Esri World Imagery is proprietary, <b>not open source</b>. Esri's terms of use apply. Powered by Esri; imagery: Esri, Vantor, Earthstar Geographics, and the GIS User Community.</div>}
         <div className="lp-sec">Overlays</div>
         {OVERLAYS.map(row)}
         <div className="lp-sec">Terrain</div>

@@ -4,6 +4,7 @@ import { marked } from 'marked'
 import { chromium } from 'playwright-core'
 
 const docs = new URL('../docs/', import.meta.url)
+const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
 const md = readFileSync(new URL('USER_GUIDE.md', docs), 'utf8')
 const body = marked.parse(md.replace(/\(DROPBOX_SETUP\.md\)/g, '(https://github.com/cdrjohnson/geoclip-map/blob/main/docs/DROPBOX_SETUP.md)'))
 const html = `<!doctype html><html><head><meta charset="utf-8"><title>GeoClip Map — User Guide</title><style>
@@ -30,7 +31,7 @@ const browser = await chromium.launch({ executablePath: exe, headless: true })
 const page = await browser.newPage()
 await page.goto(tmp.href, { waitUntil: 'load' })
 await page.pdf({ path: new URL('USER_GUIDE.pdf', docs).pathname, format: 'A4', printBackground: true, displayHeaderFooter: true,
-  headerTemplate: '<span></span>', footerTemplate: '<div style="font-size:8px;width:100%;text-align:center;color:#888">GeoClip Map User Guide · v1.0.0 · page <span class="pageNumber"></span> of <span class="totalPages"></span></div>',
+  headerTemplate: '<span></span>', footerTemplate: `<div style="font-size:8px;width:100%;text-align:center;color:#888">GeoClip Map User Guide · v${VERSION} · page <span class="pageNumber"></span> of <span class="totalPages"></span></div>`,
   margin: { top: '16mm', bottom: '18mm', left: '15mm', right: '15mm' } })
 await browser.close()
 const { unlinkSync } = await import('node:fs'); unlinkSync(tmp)

@@ -3,7 +3,7 @@ import maplibregl, { type GeoJSONSource, type LngLatLike, type Map as MLMap, typ
 import mlcontour from 'maplibre-contour'
 import 'maplibre-gl/dist/maplibre-gl.css'
 import type { BaseStyle, LayerPrefs } from '../prefs'
-import { CONTOUR_THRESHOLDS, OMTILES, STYLE_URLS, TERRAIN_TILES, classifyLayer, extraLayers, groupVisible, satelliteStyle } from './layers'
+import { CONTOUR_THRESHOLDS, OMTILES, STYLE_URLS, TERRAIN_TILES, classifyLayer, extraLayers, groupVisible, isImagery, satelliteStyle, type MapView } from './layers'
 import type { TrackPoint } from '../types'
 
 export interface MapClip { id: string; title: string; color: string; points: TrackPoint[] }
@@ -13,6 +13,7 @@ export interface EngineCallbacks {
   onPhotoClick?: (photoId: string) => void
   onPhotoMoved?: (photoId: string, lat: number, lon: number) => void
   onMove?: () => void
+  onMoveEnd?: () => void
   onStyleReady?: () => void
 }
 
@@ -78,7 +79,7 @@ export class MapEngine {
     this.prefs = { ...prefs }
     this.map = new maplibregl.Map({
       container,
-      style: base === 'satellite' ? satelliteStyle() : STYLE_URLS[base],
+      style: isImagery(base) ? satelliteStyle(base as 'satellite' | 'esri') : STYLE_URLS[base as keyof typeof STYLE_URLS],
       center: [-98.5, 39.5], zoom: 3.2, maxPitch: 75, attributionControl: false, fadeDuration: 0,
       canvasContextAttributes: { preserveDrawingBuffer: false },
     } as any)
@@ -91,6 +92,7 @@ export class MapEngine {
     this.map.on('mouseleave', 'route-hit', () => { this.map.getCanvas().style.cursor = '' })
     this.map.on('rotate', () => this.drawHeading())
     this.map.on('move', () => this.cb.onMove?.())
+    this.map.on('moveend', () => this.cb.onMoveEnd?.())
     Object.keys(STYLE_URLS).forEach((n) => { fetchStyle(n).catch(() => {}) })
   }
 
@@ -101,7 +103,7 @@ export class MapEngine {
   private async onStyleLoad() {
     const seq = ++this.styleSeq
     this.ready = false
-    if (this.base === 'satellite') {
+    if (isImagery(this.base)) {
       if (!this.map.getSource('openmaptiles')) this.map.addSource('openmaptiles', { type: 'vector', url: OMTILES })
       const lib = await fetchStyle('liberty').catch(() => null)
       if (seq !== this.styleSeq) return
@@ -201,7 +203,7 @@ export class MapEngine {
     try { m.setTerrain(p.terrain3d ? { source: 'terrain', exaggeration: 2.0 } : null) } catch (e) { console.warn('terrain', e) }
     if (p.terrain3d) {
       try {
-        (m as any).setSky?.(this.base === 'satellite'
+        (m as any).setSky?.(isImagery(this.base)
           ? { 'sky-color': '#7ea4c9', 'horizon-color': '#e7d3b0', 'fog-color': '#c9b89a', 'sky-horizon-blend': 0.25 }
           : { 'sky-color': '#1a2230', 'horizon-color': '#6b7c92', 'fog-color': '#1b212c', 'sky-horizon-blend': 0.2 })
       } catch { /* optional */ }
@@ -217,7 +219,7 @@ export class MapEngine {
     if (!m.getSource('contours')) {
       m.addSource('contours', { type: 'vector', tiles: [demSource.contourProtocolUrl({ multiplier: 1, thresholds: CONTOUR_THRESHOLDS })], maxzoom: 15 })
     }
-    const dark = this.base === 'dark' || this.base === 'fiord', sat = this.base === 'satellite'
+    const dark = this.base === 'dark' || this.base === 'fiord', sat = isImagery(this.base)
     const minor = sat ? 'rgba(255,255,230,0.45)' : dark ? 'rgba(237,210,150,0.42)' : 'rgba(90,70,40,0.45)'
     const major = sat ? 'rgba(255,245,200,0.85)' : dark ? 'rgba(247,224,170,0.8)' : 'rgba(80,60,30,0.75)'
     if (!m.getLayer('contour-lines')) {
@@ -285,7 +287,7 @@ export class MapEngine {
     if (base === this.base) return
     this.base = base
     this.ready = false
-    this.map.setStyle(base === 'satellite' ? satelliteStyle() : STYLE_URLS[base], { diff: false })
+    this.map.setStyle(isImagery(base) ? satelliteStyle(base as 'satellite' | 'esri') : STYLE_URLS[base as keyof typeof STYLE_URLS], { diff: false })
   }
   setPrefs(p: LayerPrefs) {
     this.prefs = { ...p }
@@ -307,6 +309,8 @@ export class MapEngine {
     this.map.fitBounds([[w, s], [e, n]], { padding: opts.padding ?? 80, maxZoom: opts.maxZoom ?? 16, animate: opts.animate ?? true, duration: 700 })
   }
   flyTo(center: LngLatLike, zoom?: number) { this.map.flyTo({ center, zoom: zoom ?? Math.max(this.map.getZoom(), 15), duration: 700 }) }
+  /** Current view for attribution: bounds [w,s,e,n] and zoom. */
+  view(): MapView { const b = this.map.getBounds(); return { bounds: [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()], zoom: this.map.getZoom() } }
   project(lon: number, lat: number) { return this.map.project([lon, lat]) }
   unproject(x: number, y: number) { return this.map.unproject([x, y]) }
 }
